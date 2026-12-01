@@ -1,4 +1,9 @@
-import type { CareerLevelData, Direction, LevelData } from './parlineEngine';
+import type {
+  CareerLevelData,
+  DailyChallengeTwist,
+  Direction,
+  LevelData,
+} from './parlineEngine';
 
 export type InitResponse = {
   type: 'init';
@@ -67,6 +72,45 @@ export type SubmitResponse = {
 export type ShareCommentResponse = {
   status: 'success';
   commentId: string;
+};
+
+export type DailyChallengeLeaderboardEntry = {
+  rank: number;
+  username: string;
+  puzzlesSolved: number;
+  timeToScoreMs: number;
+  isYou: boolean;
+};
+
+export type DailyChallengeInitResponse = {
+  type: 'daily-challenge-init';
+  seed: string;
+  twist: DailyChallengeTwist;
+  userId: string | null;
+  username: string | null;
+  round: number;
+  level: Omit<LevelData, 'solutionPath'> | null;
+  puzzlesSolved: number;
+  durationMs: number;
+  remainingMs: number;
+  ended: boolean;
+  rank: number | null;
+  participants: number;
+  leaderboard: DailyChallengeLeaderboardEntry[];
+};
+
+export type DailyChallengeSolveResponse = {
+  type: 'daily-challenge-solved';
+  seed: string;
+  twist: DailyChallengeTwist;
+  round: number;
+  level: Omit<LevelData, 'solutionPath'> | null;
+  puzzlesSolved: number;
+  remainingMs: number;
+  ended: boolean;
+  rank: number | null;
+  participants: number;
+  leaderboard: DailyChallengeLeaderboardEntry[];
 };
 
 export type CareerLevelRecord = {

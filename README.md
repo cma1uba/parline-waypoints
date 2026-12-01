@@ -1,7 +1,8 @@
 # Parline-Waypoints
 
 Parline-Waypoints is a daily sliding-waypoint puzzle built with React,
-TypeScript, Vite, and Devvit Web. Each day has one shared tactical grid and a
+TypeScript, Vite, and Devvit Web. Each day, players get a five-minute sprint to
+solve as many deterministic boards as possible and compete on a
 server-verified leaderboard.
 
 ## How to play
@@ -21,27 +22,39 @@ Use the arrow keys or **WASD** on desktop, swipe on the board, or tap the
 directional pad. The character faces the last played direction and the trace
 marks each stopping waypoint. **Undo** restores the previous waypoint.
 **Reset** restores the starting position. The par is the minimum number of
-valid slides needed to reach the goal.
+valid slides needed to reach the goal. Optional synthesized movement, impact,
+edge, and completion sounds can be muted with the speaker button; audio starts
+after the first gameplay interaction to comply with browser autoplay rules.
 
-## Daily levels and par
+## Daily timed challenge
+
+The daily challenge lasts five minutes. Boards are generated deterministically
+from the UTC date and a sequential round number, so each player gets the same
+board sequence and daily twist. The twist is one of **Wall Surge** (denser
+obstacles), **Wide Field** (larger boards), or **Long Route** (a higher minimum
+waypoint count). Board size, wall density, and target route length increase
+every four puzzles, up to a capped final stage. Solve a board to advance
+immediately; an edge collision ends only that board, and it does not add to the
+score. Use arrow keys or WASD, swipe, or tap the directional controls. Restart
+and Undo are available while time remains.
+
+Authenticated sessions start on the server and resume with the same deadline
+after a refresh. Each submitted board is regenerated and replayed on the server
+before the score advances. Anonymous players can play a local practice sprint,
+but need to sign in to appear on the leaderboard.
+The date-based twist and round-based difficulty are shared helpers, so the
+client and server always generate matching boards and apply identical solve
+verification.
+
+The end-of-session leaderboard ranks players by the number of puzzles solved.
+Players tied on puzzle count are ordered by who reached that score first. Daily
+session progress and ranking records are stored in Devvit Redis.
 
 The shared engine in `src/shared/parlineEngine.ts` uses a seeded, pure
-TypeScript PRNG to generate a deterministic board from a UTC date seed
-(`YYYY-MM-DD`). The same seed and generation settings always produce the same
-level on both client and server.
-
-The engine generates candidate wall layouts and runs a breadth-first search
-(BFS) over player positions. BFS returns the shortest waypoint path; its length
-is the level's par. Candidate generation selects a solvable board within the
-configured move range, with a deterministic fallback if it reaches its attempt
-limit.
-
-The client does not receive the solution path. On completion, the server
-regenerates the seeded level and replays the submitted directions before
-recording a result. Scores are ordered by move count and then elapsed time.
-Player records, streaks, solver totals, and leaderboards are stored in Devvit
-Redis. Authenticated players can save results and share them to the post;
-anonymous players can still play a local practice run.
+TypeScript PRNG to generate the boards. It generates candidate wall layouts and
+runs breadth-first search (BFS) over player positions; the shortest waypoint
+path is available as each puzzle's par for development and testing. The client
+does not receive the solution path.
 
 ## Career chapters and difficulty
 
@@ -56,13 +69,20 @@ obstacles progressively:
 - Moving blocks patrol a short loop and block a slide when they occupy its
   route.
 - Rotating obstacles sweep their arms through a quarter-turn cycle.
+- Rotating projectiles orbit a marked core and stop the character if they
+  occupy a tile as it is reached.
+- Paired teleportation ports instantly transfer the character to the matching
+  port, then the slide continues in the same direction. A portal pair can only
+  activate once during a single slide.
 - Breakable blocks stop the character on impact, then remain cleared until
   reset; Undo restores the previous obstacle state.
 - Timing gates cycle open and closed in real time. Wait for an opening, then
   commit to the slide. Gate timing is based on the run clock and checked by the
   server from the submitted move times.
 
-The HUD identifies the active obstacle types and whether a timing gate is open.
+Later chapter 2 routes add portals and rotating projectiles to the moving blocks,
+rotating obstacles, breakable blocks, and timed gates. The HUD identifies the
+active obstacle types and whether a timing gate is open.
 Use either chapter selector on the Journey screen; chapter 2 unlocks after
 clearing chapter 1. Both the obstacle layouts and their timing phases are
 seeded, so every player gets the same challenge. Players can undo or restart
@@ -93,7 +113,10 @@ For a Devvit Web playtest:
 
 4. Follow the Devvit CLI prompts to open the playtest post. The moderator menu
    action **Create Parline-Waypoints post** and the app-install trigger also
-   create a post using the game entrypoint.
+   create a post using the game entrypoint. To restart your own five-minute
+   challenge during testing, use the moderator menu action **Reset my Daily
+   Challenge (today)**. It removes only the moderator's session and leaderboard
+   entry for the current UTC date.
 
 The daily seed uses the current UTC date, so the generated level changes at
 UTC midnight. The engine's focused checks can also be run directly with

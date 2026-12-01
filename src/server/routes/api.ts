@@ -3,6 +3,8 @@ import { context, redis, reddit } from '@devvit/web/server';
 import {
   generateCareerLevel,
   generateDailyLevel,
+  getDailyChallengeLevel,
+  getDailyChallengeTwist,
   simulateCareerSlide,
   simulateSlide,
   type CareerLevelData,
@@ -10,6 +12,10 @@ import {
   type LevelData,
   type Point,
 } from '../../shared/parlineEngine';
+import {
+  DAILY_CHALLENGE_DURATION_MS,
+  dailyChallengeRankScore,
+} from '../../shared/dailyChallenge';
 import type {
   DecrementResponse,
   IncrementResponse,
@@ -23,6 +29,9 @@ import type {
   StreakRecord,
   SubmitResponse,
   SolvedRecord,
+  DailyChallengeInitResponse,
+  DailyChallengeLeaderboardEntry,
+  DailyChallengeSolveResponse,
 } from '../../shared/api';
 
 type ErrorResponse = {
@@ -40,6 +49,22 @@ const MAX_SUBMITTED_MOVES = 1000;
 const MAX_TIME_MS = 999_999_999;
 const TIME_SCORE_FACTOR = 1_000_000_000;
 const MAX_TRANSACTION_ATTEMPTS = 5;
+const DAILY_CHALLENGE_KEY_TTL_SECONDS = 48 * 60 * 60;
+
+type DailyChallengeSession = {
+  seed: string;
+  startedAtMs: number;
+  expiresAtMs: number;
+  round: number;
+  puzzlesSolved: number;
+  username: string;
+};
+
+type DailyChallengeScore = {
+  username: string;
+  puzzlesSolved: number;
+  timeToScoreMs: number;
+};
 
 export const api = new Hono();
 
@@ -173,6 +198,88 @@ async function getLeaderboard(seed: string): Promise<LeaderboardEntry[]> {
   return entries.filter((entry): entry is LeaderboardEntry => entry !== null);
 }
 
+function readDailyChallengeSession(
+  value: string | undefined
+): DailyChallengeSession | null {
+  if (!value) return null;
+  const parsed: unknown = JSON.parse(value);
+  if (
+    !isRecord(parsed) ||
+    typeof parsed.seed !== 'string' ||
+    typeof parsed.startedAtMs !== 'number' ||
+    typeof parsed.expiresAtMs !== 'number' ||
+    typeof parsed.round !== 'number' ||
+    typeof parsed.puzzlesSolved !== 'number' ||
+    typeof parsed.username !== 'string'
+  ) {
+    throw new Error('Stored Daily Challenge session has an invalid shape');
+  }
+  return parsed as DailyChallengeSession;
+}
+
+function readDailyChallengeScore(
+  value: string | undefined
+): DailyChallengeScore | null {
+  if (!value) return null;
+  const parsed: unknown = JSON.parse(value);
+  if (
+    !isRecord(parsed) ||
+    typeof parsed.username !== 'string' ||
+    typeof parsed.puzzlesSolved !== 'number' ||
+    typeof parsed.timeToScoreMs !== 'number'
+  ) {
+    throw new Error('Stored Daily Challenge score has an invalid shape');
+  }
+  return parsed as DailyChallengeScore;
+}
+
+function dailyChallengeScoreKey(seed: string, userId: string): string {
+  return `parline:daily-score:${seed}:${userId}`;
+}
+
+function dailyChallengeSessionKey(seed: string, userId: string): string {
+  return `parline:daily-session:${seed}:${userId}`;
+}
+
+function dailyChallengeLeaderboardKey(seed: string): string {
+  return `parline:daily-lb:${seed}`;
+}
+
+async function getDailyChallengeLeaderboard(
+  seed: string,
+  userId: string | null
+): Promise<{
+  entries: DailyChallengeLeaderboardEntry[];
+  participants: number;
+}> {
+  const key = dailyChallengeLeaderboardKey(seed);
+  const [rankedMembers, participants] = await Promise.all([
+    redis.zRange(key, 0, 9, { by: 'rank' }),
+    redis.zCard(key),
+  ]);
+  const entries = await Promise.all(
+    rankedMembers.map(async ({ member }, index) => {
+      const score = readDailyChallengeScore(
+        await redis.get(dailyChallengeScoreKey(seed, member))
+      );
+      if (!score) return null;
+      return {
+        rank: index + 1,
+        username: score.username,
+        puzzlesSolved: score.puzzlesSolved,
+        timeToScoreMs: score.timeToScoreMs,
+        isYou: member === userId,
+      };
+    })
+  );
+  return {
+    entries: entries.filter(
+      (entry): entry is DailyChallengeLeaderboardEntry => entry !== null
+    ),
+    participants,
+  };
+}
+
 function nextStreak(previous: StreakRecord, seed: string): StreakRecord {
   if (previous.lastDate === seed) {
     return previous;
@@ -282,6 +389,271 @@ function verifyCareerRun(
     ? { position, grid }
     : null;
 }
+
+api.get('/daily-challenge/init', async (c) => {
+  const seed = new Date().toISOString().slice(0, 10);
+  const userId = context.userId ?? null;
+  const username = context.username ?? null;
+  const twist = getDailyChallengeTwist(seed);
+  const now = Date.now();
+  let session: DailyChallengeSession | null = null;
+  let score: DailyChallengeScore | null = null;
+  let rank: number | null = null;
+
+  try {
+    if (userId) {
+      const sessionKey = dailyChallengeSessionKey(seed, userId);
+      for (let attempt = 0; attempt < MAX_TRANSACTION_ATTEMPTS; attempt += 1) {
+        const transaction = await redis.watch(sessionKey);
+        session = readDailyChallengeSession(await redis.get(sessionKey));
+        if (session) {
+          await transaction.unwatch();
+          break;
+        }
+
+        const startedAtMs = Date.now();
+        session = {
+          seed,
+          startedAtMs,
+          expiresAtMs: startedAtMs + DAILY_CHALLENGE_DURATION_MS,
+          round: 1,
+          puzzlesSolved: 0,
+          username: username ?? 'Player',
+        };
+        await transaction.multi();
+        await transaction.set(sessionKey, JSON.stringify(session));
+        await transaction.expire(sessionKey, DAILY_CHALLENGE_KEY_TTL_SECONDS);
+        const result = await transaction.exec();
+        if (result.length > 0) break;
+        session = null;
+      }
+
+      if (!session) {
+        return c.json<ErrorResponse>(
+          {
+            status: 'error',
+            message: 'Could not start the Daily Challenge; please retry',
+          },
+          409
+        );
+      }
+      const [scoreValue, userRank] = await Promise.all([
+        redis.get(dailyChallengeScoreKey(seed, userId)),
+        redis.zRank(dailyChallengeLeaderboardKey(seed), userId),
+      ]);
+      score = readDailyChallengeScore(scoreValue);
+      rank = userRank === undefined ? null : userRank + 1;
+    } else {
+      session = {
+        seed,
+        startedAtMs: now,
+        expiresAtMs: now + DAILY_CHALLENGE_DURATION_MS,
+        round: 1,
+        puzzlesSolved: 0,
+        username: 'Guest',
+      };
+    }
+
+    const leaderboard = await getDailyChallengeLeaderboard(seed, userId);
+    const ended = Date.now() >= session.expiresAtMs;
+    const level = ended
+      ? null
+      : serializeLevel(getDailyChallengeLevel(seed, session.round));
+    return c.json<DailyChallengeInitResponse>({
+      type: 'daily-challenge-init',
+      seed,
+      twist,
+      userId,
+      username,
+      round: session.round,
+      level,
+      puzzlesSolved: score?.puzzlesSolved ?? session.puzzlesSolved,
+      durationMs: DAILY_CHALLENGE_DURATION_MS,
+      remainingMs: Math.max(0, session.expiresAtMs - Date.now()),
+      ended,
+      rank,
+      participants: leaderboard.participants,
+      leaderboard: leaderboard.entries,
+    });
+  } catch (error) {
+    console.error('API Daily Challenge Init Error:', error);
+    return c.json<ErrorResponse>(
+      { status: 'error', message: 'Failed to start Daily Challenge' },
+      500
+    );
+  }
+});
+
+api.post('/daily-challenge/solve', async (c) => {
+  const userId = context.userId;
+  if (!userId) {
+    return c.json<ErrorResponse>(
+      { status: 'error', message: 'Sign in to enter the Daily leaderboard' },
+      401
+    );
+  }
+
+  let payload: unknown;
+  try {
+    payload = await c.req.json<unknown>();
+  } catch {
+    return c.json<ErrorResponse>(
+      { status: 'error', message: 'Request body must be valid JSON' },
+      400
+    );
+  }
+  if (!isRecord(payload)) {
+    return c.json<ErrorResponse>(
+      { status: 'error', message: 'Request body must be an object' },
+      400
+    );
+  }
+
+  const { seed, round, moves } = payload;
+  if (
+    !isDateSeed(seed) ||
+    seed !== new Date().toISOString().slice(0, 10) ||
+    !Number.isSafeInteger(round) ||
+    (round as number) < 1 ||
+    !Array.isArray(moves) ||
+    moves.length === 0 ||
+    moves.length > MAX_SUBMITTED_MOVES ||
+    !moves.every(
+      (direction) => typeof direction === 'string' && DIRECTIONS.has(direction)
+    )
+  ) {
+    return c.json<ErrorResponse>(
+      {
+        status: 'error',
+        message: 'Invalid daily challenge seed, round, or moves',
+      },
+      400
+    );
+  }
+
+  const directions = moves as Direction[];
+  const roundNumber = round as number;
+  const level = getDailyChallengeLevel(seed, roundNumber);
+  const verification = verifyRun(directions, level);
+  if (
+    !verification ||
+    verification.position.r !== level.goal.r ||
+    verification.position.c !== level.goal.c
+  ) {
+    return c.json<ErrorResponse>(
+      { status: 'error', message: 'Puzzle was not solved with a legal route' },
+      400
+    );
+  }
+
+  const sessionKey = dailyChallengeSessionKey(seed, userId);
+  const scoreKey = dailyChallengeScoreKey(seed, userId);
+  const leaderboardKey = dailyChallengeLeaderboardKey(seed);
+  let completedSession: DailyChallengeSession | null = null;
+  let completedScore: DailyChallengeScore | null = null;
+
+  try {
+    let committed = false;
+    for (let attempt = 0; attempt < MAX_TRANSACTION_ATTEMPTS; attempt += 1) {
+      const transaction = await redis.watch(
+        sessionKey,
+        scoreKey,
+        leaderboardKey
+      );
+      const session = readDailyChallengeSession(await redis.get(sessionKey));
+      const now = Date.now();
+      if (!session || session.seed !== seed) {
+        await transaction.unwatch();
+        return c.json<ErrorResponse>(
+          { status: 'error', message: 'Daily Challenge session not found' },
+          409
+        );
+      }
+      if (now >= session.expiresAtMs) {
+        await transaction.unwatch();
+        return c.json<ErrorResponse>(
+          { status: 'error', message: 'Daily Challenge time has expired' },
+          409
+        );
+      }
+      if (session.round !== roundNumber) {
+        await transaction.unwatch();
+        return c.json<ErrorResponse>(
+          { status: 'error', message: 'This puzzle was already submitted' },
+          409
+        );
+      }
+
+      const puzzlesSolved = session.puzzlesSolved + 1;
+      const timeToScoreMs = Math.min(
+        DAILY_CHALLENGE_DURATION_MS,
+        now - session.startedAtMs
+      );
+      completedScore = {
+        username: context.username ?? session.username,
+        puzzlesSolved,
+        timeToScoreMs,
+      };
+      completedSession = {
+        ...session,
+        username: completedScore.username,
+        round: roundNumber + 1,
+        puzzlesSolved,
+      };
+
+      await transaction.multi();
+      await transaction.set(sessionKey, JSON.stringify(completedSession));
+      await transaction.set(scoreKey, JSON.stringify(completedScore));
+      await transaction.zAdd(leaderboardKey, {
+        member: userId,
+        score: dailyChallengeRankScore(puzzlesSolved, timeToScoreMs),
+      });
+      await transaction.expire(sessionKey, DAILY_CHALLENGE_KEY_TTL_SECONDS);
+      await transaction.expire(scoreKey, DAILY_CHALLENGE_KEY_TTL_SECONDS);
+      await transaction.expire(leaderboardKey, DAILY_CHALLENGE_KEY_TTL_SECONDS);
+      const result = await transaction.exec();
+      if (result.length > 0) {
+        committed = true;
+        break;
+      }
+    }
+
+    if (!committed || !completedSession || !completedScore) {
+      return c.json<ErrorResponse>(
+        { status: 'error', message: 'Could not record puzzle; please retry' },
+        409
+      );
+    }
+
+    const [leaderboard, userRank] = await Promise.all([
+      getDailyChallengeLeaderboard(seed, userId),
+      redis.zRank(leaderboardKey, userId),
+    ]);
+    const now = Date.now();
+    const ended = now >= completedSession.expiresAtMs;
+    return c.json<DailyChallengeSolveResponse>({
+      type: 'daily-challenge-solved',
+      seed,
+      twist: getDailyChallengeTwist(seed),
+      round: completedSession.round,
+      level: ended
+        ? null
+        : serializeLevel(getDailyChallengeLevel(seed, completedSession.round)),
+      puzzlesSolved: completedScore.puzzlesSolved,
+      remainingMs: Math.max(0, completedSession.expiresAtMs - now),
+      ended,
+      rank: userRank === undefined ? null : userRank + 1,
+      participants: leaderboard.participants,
+      leaderboard: leaderboard.entries,
+    });
+  } catch (error) {
+    console.error(`API Daily Challenge Solve Error for user ${userId}:`, error);
+    return c.json<ErrorResponse>(
+      { status: 'error', message: 'Failed to record Daily Challenge puzzle' },
+      500
+    );
+  }
+});
 
 api.get('/init', async (c) => {
   try {

@@ -10,9 +10,11 @@ import {
 } from 'react';
 import { createRoot } from 'react-dom/client';
 import { RouteReveal } from './route-reveal';
+import { playGameSound } from './gameAudio';
 import {
   getCareerObstacleCells,
   getMovingBlockCells,
+  getRotatingProjectileCells,
   isTimingGateOpen,
   simulateCareerSlide,
   simulateSlide,
@@ -74,6 +76,11 @@ type RunState = {
   }>;
 };
 
+type BoardEffect = {
+  type: 'wall' | 'edge' | 'goal' | 'teleport';
+  sequence: number;
+};
+
 function makeRun(level: CareerLevelSummary): RunState {
   return {
     position: level.start,
@@ -111,14 +118,39 @@ export function App() {
   const [animationMs, setAnimationMs] = useState(0);
   const [animating, setAnimating] = useState(false);
   const [gameOver, setGameOver] = useState(false);
+  const [soundEnabled, setSoundEnabled] = useState(true);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [boardEffect, setBoardEffect] = useState<BoardEffect | null>(null);
   const startedAtRef = useRef(0);
   const busyRef = useRef(false);
   const swipeStartRef = useRef<{ x: number; y: number } | null>(null);
+  const effectSequenceRef = useRef(0);
+  const effectTimerRef = useRef<number | null>(null);
 
   const setCurrentRun = useCallback((next: RunState) => {
     runRef.current = next;
     setRun(next);
   }, []);
+
+  const showBoardEffect = useCallback((type: BoardEffect['type']) => {
+    if (effectTimerRef.current !== null) {
+      window.clearTimeout(effectTimerRef.current);
+    }
+    setBoardEffect({ type, sequence: ++effectSequenceRef.current });
+    effectTimerRef.current = window.setTimeout(() => {
+      setBoardEffect(null);
+      effectTimerRef.current = null;
+    }, 420);
+  }, []);
+
+  useEffect(
+    () => () => {
+      if (effectTimerRef.current !== null) {
+        window.clearTimeout(effectTimerRef.current);
+      }
+    },
+    []
+  );
 
   useEffect(() => {
     let active = true;
@@ -201,6 +233,7 @@ export function App() {
                   : 'OVER_PAR',
           };
           setPracticeMode(true);
+          playGameSound('complete', soundEnabled);
           setResult(practiceResult);
           setElapsedMs(timeMs);
           setData((current) =>
@@ -241,6 +274,7 @@ export function App() {
               : 'Could not save career level'
           );
         setResult(body as CareerSubmitResponse);
+        playGameSound('complete', soundEnabled);
         setElapsedMs(timeMs);
         setData((current) =>
           current
@@ -274,7 +308,7 @@ export function App() {
         busyRef.current = false;
       }
     },
-    [data, practiceMode]
+    [data, practiceMode, soundEnabled]
   );
 
   const move = useCallback(
@@ -319,6 +353,7 @@ export function App() {
       if (slide.status === 'NO_OP') {
         return;
       }
+      playGameSound('slide', soundEnabled);
 
       const snapshot = {
         position: current.position,
@@ -338,6 +373,7 @@ export function App() {
         history: [...current.history, snapshot],
       };
       const duration = Math.max(100, slide.traversedPath.length * 52);
+      const teleported = Boolean(slide.teleports?.length);
       setAnimationMs(duration);
       setCurrentRun(next);
       busyRef.current = true;
@@ -345,17 +381,36 @@ export function App() {
       window.setTimeout(() => {
         setAnimating(false);
         if (slide.status === 'OUT_OF_BOUNDS') {
+          playGameSound('edge', soundEnabled);
+          showBoardEffect('edge');
           setGameOver(true);
           busyRef.current = false;
         } else if (slide.status === 'GOAL') {
+          playGameSound('goal', soundEnabled);
+          showBoardEffect('goal');
           busyRef.current = false;
           void submit(level, next.directions, next.moveTimesMs);
+        } else if (teleported) {
+          playGameSound('teleport', soundEnabled);
+          showBoardEffect('teleport');
+          busyRef.current = false;
         } else {
+          playGameSound('wall', soundEnabled);
+          showBoardEffect('wall');
           busyRef.current = false;
         }
       }, duration);
     },
-    [data, gameOver, screen, selected, setCurrentRun, submit]
+    [
+      data,
+      gameOver,
+      screen,
+      selected,
+      setCurrentRun,
+      showBoardEffect,
+      soundEnabled,
+      submit,
+    ]
   );
 
   useEffect(() => {
@@ -482,6 +537,10 @@ export function App() {
             );
           })
         : [];
+    const activeProjectileCells =
+      level.chapter === 2
+        ? getRotatingProjectileCells(careerLevel, elapsedMs)
+        : [];
     return (
       <main className="game-shell game-shell-immersive career-play-shell">
         <div className="game-frame">
@@ -498,6 +557,48 @@ export function App() {
               {level.chapter === 1 ? 'FIRST LIGHT' : 'CLOCKWORK CIRCUIT'}
               {practiceMode ? ' · PRACTICE' : ''}
             </span>
+            <button
+              className="game-menu-button"
+              onClick={() => setMenuOpen((open) => !open)}
+              aria-label={menuOpen ? 'Close game menu' : 'Open game menu'}
+              aria-expanded={menuOpen}
+              aria-haspopup="dialog"
+            >
+              <span aria-hidden="true">{menuOpen ? '×' : '☰'}</span>
+            </button>
+            {menuOpen && (
+              <section
+                className="game-menu-panel"
+                role="dialog"
+                aria-label="Game menu"
+              >
+                <p className="eyebrow">GAME MENU</p>
+                <button
+                  className="game-menu-sound"
+                  onClick={() => {
+                    const next = !soundEnabled;
+                    setSoundEnabled(next);
+                    playGameSound('toggle', next);
+                  }}
+                  aria-pressed={soundEnabled}
+                >
+                  <span className="game-menu-sound-icon" aria-hidden="true">
+                    {soundEnabled ? '🔊' : '🔇'}
+                  </span>
+                  <span>
+                    <strong>Sound effects</strong>
+                    <small>{soundEnabled ? 'On' : 'Off'}</small>
+                  </span>
+                  <span className="game-menu-switch" aria-hidden="true">
+                    <i className={soundEnabled ? 'game-menu-switch-on' : ''} />
+                  </span>
+                </button>
+                <p className="game-menu-hint">
+                  Slide until a wall stops you. Avoid the board edge and reach
+                  the goal.
+                </p>
+              </section>
+            )}
             <span className="career-play-lives">
               {result ? '✓' : '◆'} {level.level}
             </span>
@@ -521,6 +622,10 @@ export function App() {
               <p className="mechanic-legend">
                 {level.movingBlocks.length > 0 && <span>◆ Moving</span>}
                 {level.rotatingObstacles.length > 0 && <span>✣ Rotating</span>}
+                {level.rotatingProjectiles.length > 0 && (
+                  <span>✦ Projectile</span>
+                )}
+                {level.teleportPairs.length > 0 && <span>⟡ Teleports</span>}
                 {level.breakableBlocks.length > 0 && <span>▧ Breakable</span>}
                 {level.timingGates.length > 0 && (
                   <span>
@@ -564,6 +669,24 @@ export function App() {
                   const rotating = activeRotatingCells.some(
                     (point) => point.r === r && point.c === c
                   );
+                  const projectile = activeProjectileCells.some(
+                    (point) => point.r === r && point.c === c
+                  );
+                  const projectileCenter = level.rotatingProjectiles.some(
+                    (item) => item.center.r === r && item.center.c === c
+                  );
+                  const teleportPairIndex = level.teleportPairs.findIndex(
+                    ({ first, second }) =>
+                      (first.r === r && first.c === c) ||
+                      (second.r === r && second.c === c)
+                  );
+                  const teleportLabel =
+                    teleportPairIndex >= 0
+                      ? level.teleportPairs[teleportPairIndex]!.first.r === r &&
+                        level.teleportPairs[teleportPairIndex]!.first.c === c
+                        ? 'A'
+                        : 'B'
+                      : null;
                   const breakableIndex = level.breakableBlocks.findIndex(
                     (point) => point.r === r && point.c === c
                   );
@@ -583,6 +706,9 @@ export function App() {
                         cell === 'WALL' ? 'cell-wall' : '',
                         moving ? 'cell-moving-block' : '',
                         rotating ? 'cell-rotating-block' : '',
+                        projectile ? 'cell-rotating-projectile' : '',
+                        projectileCenter ? 'cell-projectile-center' : '',
+                        teleportLabel ? 'cell-teleport-port' : '',
                         breakable ? 'cell-breakable-block' : '',
                         gate
                           ? gateOpen
@@ -597,17 +723,32 @@ export function App() {
                           ? 'Moving block'
                           : rotating
                             ? 'Rotating obstacle'
-                            : breakable
-                              ? 'Breakable block'
-                              : gate
-                                ? `Timing gate ${gateOpen ? 'open' : 'closed'}`
-                                : undefined
+                            : projectile
+                              ? 'Rotating projectile'
+                              : teleportLabel
+                                ? `Teleport port ${teleportLabel}`
+                                : breakable
+                                  ? 'Breakable block'
+                                  : gate
+                                    ? `Timing gate ${gateOpen ? 'open' : 'closed'}`
+                                    : undefined
                       }
                     >
                       {cell === 'WALL' && <span className="wall-mark" />}
                       {moving && <span className="moving-block-mark">◆</span>}
                       {rotating && (
                         <span className="rotating-block-mark">✣</span>
+                      )}
+                      {projectile && (
+                        <span className="rotating-projectile-mark">✦</span>
+                      )}
+                      {projectileCenter && (
+                        <span className="projectile-center-mark">⊙</span>
+                      )}
+                      {teleportLabel && (
+                        <span className="teleport-port-mark">
+                          {teleportLabel}
+                        </span>
                       )}
                       {breakable && (
                         <span className="breakable-block-mark">▧</span>
@@ -643,6 +784,13 @@ export function App() {
               >
                 ▲
               </span>
+              {boardEffect && (
+                <span
+                  key={boardEffect.sequence}
+                  className={`board-impact board-impact-${boardEffect.type}`}
+                  aria-hidden="true"
+                />
+              )}
               {feedback && <div className="board-feedback">{feedback}</div>}
               {submitting && (
                 <div className="board-feedback board-feedback-sync">

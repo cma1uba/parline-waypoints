@@ -297,15 +297,15 @@ export function Splash() {
 
         <section className="lobby-feature">
           <div className="lobby-feature-copy">
-            <p className="eyebrow">UP NEXT · DAILY CHALLENGE</p>
+            <p className="eyebrow">DAILY SPRINT · FIVE MINUTES</p>
             <strong className="lobby-par">
-              {puzzle ? puzzle.level.par : '—'}
+              5:00
             </strong>
             <p className="lobby-feature-date">
               {puzzle ? prettyDate(puzzle.seed) : 'Loading today’s level'}
             </p>
             <span className="lobby-feature-meta">
-              <i /> {puzzle?.solved ? 'RESULT SAVED' : 'NEW GRID READY'}
+              <i /> SOLVE AS MANY AS YOU CAN
             </span>
           </div>
           <div className="lobby-mini-board" aria-hidden="true">
@@ -339,9 +339,7 @@ export function Splash() {
           <span className="continue-play-icon">▶</span>
           {launching
             ? 'Opening challenge…'
-            : puzzle?.solved
-              ? 'View today’s result'
-              : 'Play daily challenge'}
+            : 'Start 5-minute challenge'}
           <span className="continue-arrow">→</span>
         </button>
 
@@ -371,7 +369,7 @@ export function Splash() {
             <span className="mode-icon mode-icon-daily">▦</span>
             <span className="mode-copy">
               <b>Daily challenge</b>
-              <small>One shared puzzle, refreshed every day</small>
+              <small>Solve as many puzzles as you can in five minutes</small>
             </span>
             <span className="mode-tag">TODAY</span>
             <span className="mode-chevron">›</span>

@@ -1,8 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  DAILY_CHALLENGE_DURATION_MS,
+  dailyChallengeRankScore,
+} from '../src/shared/dailyChallenge.ts';
+import {
   createRng,
+  getDailyChallengeLevel,
+  getDailyChallengeTwist,
   getCareerObstacleCells,
+  getRotatingProjectileCells,
   generateCareerLevel,
   generateDailyLevel,
   isTimingGateOpen,
@@ -24,6 +31,63 @@ test('createRng and daily generation are deterministic', () => {
     generateDailyLevel('2026-11-29'),
     generateDailyLevel('2026-11-29')
   );
+});
+
+test('daily challenge ranking prioritizes solved count, then time to score', () => {
+  assert.equal(DAILY_CHALLENGE_DURATION_MS, 300_000);
+  assert.ok(
+    dailyChallengeRankScore(4, 280_000) < dailyChallengeRankScore(3, 1)
+  );
+  assert.ok(
+    dailyChallengeRankScore(4, 90_000) < dailyChallengeRankScore(4, 120_000)
+  );
+});
+
+test('daily challenge twist is date-seeded and shared by every round', () => {
+  const seed = '2026-12-01';
+  const twist = getDailyChallengeTwist(seed);
+  assert.deepEqual(twist, getDailyChallengeTwist(seed));
+  assert.ok(['WALL_SURGE', 'WIDE_FIELD', 'LONG_ROUTE'].includes(twist.id));
+  assert.deepEqual(
+    getDailyChallengeLevel(seed, 1),
+    getDailyChallengeLevel(seed, 1)
+  );
+  assert.equal(
+    getDailyChallengeLevel(seed, 1).rows,
+    9 + (twist.id === 'WIDE_FIELD' ? 1 : 0)
+  );
+  assert.equal(
+    getDailyChallengeLevel(seed, 1).cols,
+    7 + (twist.id === 'WIDE_FIELD' ? 1 : 0)
+  );
+
+  const twists = new Set(
+    Array.from(
+      { length: 30 },
+      (_, index) =>
+        getDailyChallengeTwist(`2026-12-${String(index + 1).padStart(2, '0')}`)
+          .id
+    )
+  );
+  assert.equal(twists.size, 3);
+});
+
+test('daily challenge boards ramp in size and route complexity', () => {
+  const seed = '2026-12-01';
+  const twist = getDailyChallengeTwist(seed);
+  const levels = [1, 5, 9, 13].map((round) =>
+    getDailyChallengeLevel(seed, round)
+  );
+
+  levels.forEach((level, index) => {
+    const stage = index;
+    const wideField = twist.id === 'WIDE_FIELD' ? 1 : 0;
+    assert.equal(level.rows, 9 + stage + wideField);
+    assert.equal(level.cols, 7 + stage + wideField);
+    assert.deepEqual(level, getDailyChallengeLevel(seed, index * 4 + 1));
+    assert.ok(level.par >= 6 + stage + (twist.id === 'LONG_ROUTE' ? 1 : 0));
+  });
+  assert.ok(levels[3]!.par > levels[0]!.par);
 });
 
 test('a slide traces through cells and stops before walls', () => {
@@ -180,9 +244,31 @@ test('Career Part Two generates 20 progressive levels with all obstacle types', 
   assert.ok(
     secondChapter.slice(7).every((level) => level.breakableBlocks.length > 0)
   );
+  assert.ok(
+    secondChapter.slice(7).every((level) => level.teleportPairs.length === 1)
+  );
+  assert.ok(
+    secondChapter
+      .slice(11)
+      .every((level) => level.rotatingProjectiles.length === 1)
+  );
   assert.ok(secondChapter[19]!.par > secondChapter[0]!.par);
   assert.ok(secondChapter[19]!.rows > secondChapter[0]!.rows);
   assert.ok(secondChapter[19]!.cols > secondChapter[0]!.cols);
+});
+
+test('later Career Part Two levels add deterministic projectiles and paired portals', () => {
+  const teleportLevel = generateCareerLevel(28);
+  const projectileLevel = generateCareerLevel(32);
+
+  assert.equal(teleportLevel.teleportPairs.length, 1);
+  assert.equal(teleportLevel.rotatingProjectiles.length, 0);
+  assert.equal(projectileLevel.teleportPairs.length, 1);
+  assert.equal(projectileLevel.rotatingProjectiles.length, 1);
+  assert.deepEqual(projectileLevel, generateCareerLevel(32));
+  assert.deepEqual(getRotatingProjectileCells(projectileLevel, 0), [
+    projectileLevel.rotatingProjectiles[0]!.orbit[0],
+  ]);
 });
 
 test('real-time gates open and close deterministically during career slides', () => {
@@ -200,6 +286,8 @@ test('real-time gates open and close deterministically during career slides', ()
     movingBlocks: [],
     rotatingObstacles: [],
     breakableBlocks: [],
+    rotatingProjectiles: [],
+    teleportPairs: [],
     timingGates: [
       {
         position: { r: 0, c: 1 },
@@ -261,6 +349,8 @@ test('breakable blocks need a hit and are restored by resetting run state', () =
     rotatingObstacles: [],
     breakableBlocks: [{ r: 0, c: 1 }],
     timingGates: [],
+    rotatingProjectiles: [],
+    teleportPairs: [],
   };
 
   const firstHit = simulateCareerSlide(
@@ -293,4 +383,77 @@ test('breakable blocks need a hit and are restored by resetting run state', () =
   );
   assert.deepEqual(afterReset.brokenBlocks, [0]);
   assert.deepEqual(afterReset.position, level.start);
+});
+
+test('teleport pairs carry a slide to the paired port and rotating projectiles block movement', () => {
+  const level: CareerLevelData = {
+    seed: 'teleport-test',
+    rows: 3,
+    cols: 6,
+    start: { r: 1, c: 0 },
+    goal: { r: 0, c: 0 },
+    grid: [
+      ['EMPTY', 'EMPTY', 'EMPTY', 'EMPTY', 'EMPTY', 'EMPTY'],
+      ['EMPTY', 'EMPTY', 'EMPTY', 'EMPTY', 'EMPTY', 'WALL'],
+      ['EMPTY', 'EMPTY', 'EMPTY', 'EMPTY', 'EMPTY', 'EMPTY'],
+    ],
+    par: 1,
+    solutionPath: [{ r: 0, c: 0 }],
+    difficulty: 28,
+    chapter: 2,
+    movingBlocks: [],
+    rotatingObstacles: [],
+    breakableBlocks: [],
+    timingGates: [],
+    rotatingProjectiles: [],
+    teleportPairs: [
+      {
+        first: { r: 1, c: 1 },
+        second: { r: 1, c: 4 },
+      },
+    ],
+  };
+  const teleportResult = simulateCareerSlide(
+    level.start,
+    'RIGHT',
+    level.grid,
+    level,
+    0
+  );
+  assert.equal(teleportResult.status, 'MOVED');
+  assert.deepEqual(teleportResult.position, { r: 1, c: 4 });
+  assert.deepEqual(teleportResult.teleports, [
+    { from: { r: 1, c: 1 }, to: { r: 1, c: 4 } },
+  ]);
+  assert.deepEqual(teleportResult.traversedPath, [
+    { r: 1, c: 1 },
+    { r: 1, c: 4 },
+  ]);
+
+  const projectileLevel: CareerLevelData = {
+    ...level,
+    rotatingProjectiles: [
+      {
+        center: { r: 2, c: 2 },
+        orbit: [
+          { r: 1, c: 1 },
+          { r: 1, c: 2 },
+          { r: 2, c: 1 },
+          { r: 2, c: 3 },
+        ],
+        periodMs: 400,
+        phaseMs: 0,
+      },
+    ],
+    teleportPairs: [],
+  };
+  const blocked = simulateCareerSlide(
+    projectileLevel.start,
+    'RIGHT',
+    projectileLevel.grid,
+    projectileLevel,
+    0
+  );
+  assert.equal(blocked.status, 'NO_OP');
+  assert.deepEqual(blocked.position, projectileLevel.start);
 });

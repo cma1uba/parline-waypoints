@@ -30,6 +30,13 @@
         "endpoint": "/internal/menu/post-create"
       },
       {
+        "label": "Reset my Daily Challenge (today)",
+        "description": "Clear only your own Daily Challenge session and score for today",
+        "location": "subreddit",
+        "forUserType": "moderator",
+        "endpoint": "/internal/menu/daily-challenge-reset"
+      },
+      {
         "label": "Example form",
         "description": "Show a simple form",
         "location": "subreddit",

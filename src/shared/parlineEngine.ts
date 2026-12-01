@@ -27,6 +27,12 @@ export type LevelData = {
   solutionPath: Point[];
 };
 
+export type DailyChallengeTwist = {
+  id: 'WALL_SURGE' | 'WIDE_FIELD' | 'LONG_ROUTE';
+  name: string;
+  description: string;
+};
+
 export type MovingBlock = {
   path: Point[];
   periodMs: number;
@@ -47,11 +53,25 @@ export type TimingGate = {
   phaseMs: number;
 };
 
+export type RotatingProjectile = {
+  center: Point;
+  orbit: Point[];
+  periodMs: number;
+  phaseMs: number;
+};
+
+export type TeleportPair = {
+  first: Point;
+  second: Point;
+};
+
 export type CareerLevelMechanics = {
   movingBlocks: MovingBlock[];
   rotatingObstacles: RotatingObstacle[];
   breakableBlocks: Point[];
   timingGates: TimingGate[];
+  rotatingProjectiles: RotatingProjectile[];
+  teleportPairs: TeleportPair[];
 };
 
 export type CareerLevelData = LevelData &
@@ -62,6 +82,7 @@ export type CareerLevelData = LevelData &
 
 export type CareerSlideResult = SlideResult & {
   brokenBlocks: number[];
+  teleports?: Array<{ from: Point; to: Point }>;
 };
 
 export type CareerRuntimeLevel = CareerLevelMechanics & {
@@ -213,6 +234,21 @@ export function getCareerObstacleCells(
   return cells;
 }
 
+export function getRotatingProjectileCells(
+  level: CareerRuntimeLevel,
+  elapsedMs: number
+): Point[] {
+  return level.rotatingProjectiles.flatMap((projectile) => {
+    if (projectile.orbit.length === 0) return [];
+    const stepDuration = projectile.periodMs / projectile.orbit.length;
+    const index = Math.floor(
+      phaseAt(elapsedMs, projectile.phaseMs, projectile.periodMs) / stepDuration
+    );
+    const position = projectile.orbit[index];
+    return position ? [position] : [];
+  });
+}
+
 export function simulateCareerSlide(
   pos: Point,
   dir: Direction,
@@ -232,6 +268,9 @@ export function simulateCareerSlide(
       .filter(({ index }) => !nextBrokenBlocks.includes(index))
       .map(({ index }) => index)
   );
+  const teleports: Array<{ from: Point; to: Point }> = [];
+  let teleportPairUsed = false;
+  let elapsedCells = 0;
   let moved = false;
 
   if (samePoint(position, level.goal)) {
@@ -261,6 +300,7 @@ export function simulateCareerSlide(
         nextGrid: grid,
         traversedPath,
         brokenBlocks: nextBrokenBlocks,
+        ...(teleports.length > 0 ? { teleports } : {}),
       };
     }
     if (samePoint(nextPosition, level.goal)) {
@@ -271,10 +311,11 @@ export function simulateCareerSlide(
         nextGrid: grid,
         traversedPath,
         brokenBlocks: nextBrokenBlocks,
+        ...(teleports.length > 0 ? { teleports } : {}),
       };
     }
 
-    const arrivalMs = elapsedMs + (traversedPath.length + 1) * cellDurationMs;
+    const arrivalMs = elapsedMs + (elapsedCells + 1) * cellDurationMs;
     const breakableIndex = level.breakableBlocks.findIndex(
       (point, index) =>
         intactBreakableIndexes.has(index) && samePoint(point, nextPosition)
@@ -286,6 +327,7 @@ export function simulateCareerSlide(
         nextGrid: grid,
         traversedPath,
         brokenBlocks: nextBrokenBlocks,
+        ...(teleports.length > 0 ? { teleports } : {}),
       };
     }
     if (breakableIndex >= 0) {
@@ -296,12 +338,17 @@ export function simulateCareerSlide(
         nextGrid: grid,
         traversedPath,
         brokenBlocks: nextBrokenBlocks,
+        ...(teleports.length > 0 ? { teleports } : {}),
       };
     }
 
-    const dynamicBlock = getCareerObstacleCells(level, arrivalMs).some(
-      (point) => samePoint(point, nextPosition)
-    );
+    const dynamicBlock =
+      getCareerObstacleCells(level, arrivalMs).some((point) =>
+        samePoint(point, nextPosition)
+      ) ||
+      getRotatingProjectileCells(level, arrivalMs).some((point) =>
+        samePoint(point, nextPosition)
+      );
     const closedGate = level.timingGates.some(
       (gate) =>
         samePoint(gate.position, nextPosition) &&
@@ -314,12 +361,71 @@ export function simulateCareerSlide(
         nextGrid: grid,
         traversedPath,
         brokenBlocks: nextBrokenBlocks,
+        ...(teleports.length > 0 ? { teleports } : {}),
       };
+    }
+
+    const teleportPair = teleportPairUsed
+      ? undefined
+      : level.teleportPairs.find(
+          ({ first, second }) =>
+            samePoint(first, nextPosition) || samePoint(second, nextPosition)
+        );
+    if (teleportPair) {
+      const destination = samePoint(teleportPair.first, nextPosition)
+        ? teleportPair.second
+        : teleportPair.first;
+      const destinationBlocked =
+        grid[destination.r]?.[destination.c] === 'WALL' ||
+        level.breakableBlocks.some(
+          (point, index) =>
+            intactBreakableIndexes.has(index) && samePoint(point, destination)
+        ) ||
+        getCareerObstacleCells(level, arrivalMs).some((point) =>
+          samePoint(point, destination)
+        ) ||
+        getRotatingProjectileCells(level, arrivalMs).some((point) =>
+          samePoint(point, destination)
+        ) ||
+        level.timingGates.some(
+          (gate) =>
+            samePoint(gate.position, destination) &&
+            !isTimingGateOpen(gate, arrivalMs)
+        );
+      if (destinationBlocked) {
+        return {
+          status: moved ? 'MOVED' : 'NO_OP',
+          position,
+          nextGrid: grid,
+          traversedPath,
+          brokenBlocks: nextBrokenBlocks,
+          ...(teleports.length > 0 ? { teleports } : {}),
+        };
+      }
+
+      position = { ...destination };
+      traversedPath.push(nextPosition, position);
+      teleports.push({ from: nextPosition, to: position });
+      teleportPairUsed = true;
+      moved = true;
+      elapsedCells += 1;
+      if (samePoint(position, level.goal)) {
+        return {
+          status: 'GOAL',
+          position,
+          nextGrid: grid,
+          traversedPath,
+          brokenBlocks: nextBrokenBlocks,
+          teleports,
+        };
+      }
+      continue;
     }
 
     position = nextPosition;
     moved = true;
     traversedPath.push(position);
+    elapsedCells += 1;
   }
 }
 
@@ -532,6 +638,55 @@ export function generateDailyLevel(
   return createFallbackLevel(dateSeed, rows, cols);
 }
 
+const DAILY_CHALLENGE_TWISTS: readonly DailyChallengeTwist[] = [
+  {
+    id: 'WALL_SURGE',
+    name: 'Wall Surge',
+    description: 'More walls crowd every board.',
+  },
+  {
+    id: 'WIDE_FIELD',
+    name: 'Wide Field',
+    description: 'Every board stretches one row and column wider.',
+  },
+  {
+    id: 'LONG_ROUTE',
+    name: 'Long Route',
+    description: 'Boards demand at least one extra waypoint.',
+  },
+];
+
+export function getDailyChallengeTwist(dateSeed: string): DailyChallengeTwist {
+  const rng = createRng(`${dateSeed}-daily-twist`);
+  const index = Math.floor(rng() * DAILY_CHALLENGE_TWISTS.length);
+  return DAILY_CHALLENGE_TWISTS[index]!;
+}
+
+export function getDailyChallengeLevel(
+  dateSeed: string,
+  round: number
+): LevelData {
+  if (!Number.isSafeInteger(round) || round < 1) {
+    throw new RangeError('Daily Challenge round must be a positive integer');
+  }
+
+  const twist = getDailyChallengeTwist(dateSeed);
+  const stage = Math.min(3, Math.floor((round - 1) / 4));
+  const wideField = twist.id === 'WIDE_FIELD' ? 1 : 0;
+  const longRoute = twist.id === 'LONG_ROUTE' ? 1 : 0;
+  const wallSurge = twist.id === 'WALL_SURGE' ? 0.06 : 0;
+  const minMoves = 6 + stage + longRoute;
+
+  return generateDailyLevel(
+    `${dateSeed}-challenge-${round}`,
+    9 + stage + wideField,
+    7 + stage + wideField,
+    minMoves,
+    10 + stage + longRoute,
+    Math.min(0.32, 0.19 + stage * 0.025 + wallSurge)
+  );
+}
+
 export function generateCareerLevel(level: number): CareerLevelData {
   if (!Number.isInteger(level) || level < 1 || level > 40) {
     throw new RangeError('Career level must be an integer from 1 to 40');
@@ -564,6 +719,8 @@ export function generateCareerLevel(level: number): CareerLevelData {
     rotatingObstacles: [],
     breakableBlocks: [],
     timingGates: [],
+    rotatingProjectiles: [],
+    teleportPairs: [],
   };
 }
 
@@ -621,6 +778,37 @@ function findMovingPath(
       }));
       if (path.every((point) => available.has(pointKey(point)))) {
         return [{ r, c }, path[0]!, path[1]!];
+      }
+    }
+  }
+  return null;
+}
+
+function findProjectileOrbit(
+  grid: CellType[][],
+  routeKeys: Set<string>,
+  reserved: Set<string>
+): { center: Point; orbit: Point[] } | null {
+  const rows = grid.length;
+  const cols = grid[0]?.length ?? 0;
+  for (let r = 1; r < rows - 1; r += 1) {
+    for (let c = 1; c < cols - 1; c += 1) {
+      const center = { r, c };
+      const orbit = [
+        { r: r - 1, c },
+        { r, c: c + 1 },
+        { r: r + 1, c },
+        { r, c: c - 1 },
+      ];
+      if (
+        [center, ...orbit].every(
+          (point) =>
+            grid[point.r]?.[point.c] === 'EMPTY' &&
+            !routeKeys.has(pointKey(point)) &&
+            !reserved.has(pointKey(point))
+        )
+      ) {
+        return { center, orbit };
       }
     }
   }
@@ -729,6 +917,8 @@ function generateSecondChapterLevel(level: number): CareerLevelData {
   const rotatingObstacles: RotatingObstacle[] = [];
   const breakableBlocks: Point[] = [];
   const timingGates: TimingGate[] = [];
+  const rotatingProjectiles: RotatingProjectile[] = [];
+  const teleportPairs: TeleportPair[] = [];
 
   const movingPath = findMovingPath(candidateCells, reserved);
   if (movingPath) {
@@ -812,6 +1002,48 @@ function generateSecondChapterLevel(level: number): CareerLevelData {
     }
   }
 
+  if (chapterLevel >= 12) {
+    const projectile = findProjectileOrbit(generated.grid, routeKeys, reserved);
+    if (projectile) {
+      rotatingProjectiles.push({
+        ...projectile,
+        periodMs: 2600 + stage * 300,
+        phaseMs: Math.floor(rng() * 2600),
+      });
+      reserved.add(pointKey(projectile.center));
+      projectile.orbit.forEach((point) => reserved.add(pointKey(point)));
+    }
+  }
+
+  if (chapterLevel >= 8) {
+    const portCandidates = shuffled(
+      generated.grid.flatMap((row, r) =>
+        row.flatMap((cell, c) => {
+          const point = { r, c };
+          return cell === 'EMPTY' &&
+            !samePoint(point, generated.start) &&
+            !samePoint(point, generated.goal) &&
+            !routeKeys.has(pointKey(point)) &&
+            !reserved.has(pointKey(point))
+            ? [point]
+            : [];
+        })
+      ),
+      rng
+    );
+    const first = portCandidates[0];
+    const second = portCandidates.find(
+      (point) =>
+        first !== undefined &&
+        Math.abs(point.r - first.r) + Math.abs(point.c - first.c) >= 3
+    );
+    if (first && second) {
+      teleportPairs.push({ first, second });
+      reserved.add(pointKey(first));
+      reserved.add(pointKey(second));
+    }
+  }
+
   return {
     ...generated,
     difficulty: level,
@@ -820,5 +1052,7 @@ function generateSecondChapterLevel(level: number): CareerLevelData {
     rotatingObstacles,
     breakableBlocks,
     timingGates,
+    rotatingProjectiles,
+    teleportPairs,
   };
 }
